@@ -8,7 +8,7 @@ permissions:
 
 env:
   # Number of parallel jobs that each open one tunnel, like one E2E matrix entry does.
-  PROBE_JOBS: 4
+  PROBE_JOBS: 12
   # How long each job keeps its tunnel open; real E2E jobs hold it for the 3-10 minutes the tests take.
   HOLD_SECONDS: 180
   TUNNEL_PORT: 8889
@@ -71,7 +71,7 @@ jobs:
           finished=$(date -u +%FT%TZ)
 
           attempts=$(grep -c 'Opening new tunnel' /tmp/up.log || true)
-          r429=$(cat /tmp/up.log "$HOME/tunnel.log" 2>/dev/null | grep -c '429' || true)
+          r429=$(grep -c '429' /tmp/up.log || true)
           if grep -q 'Tunnel setup successful' /tmp/up.log; then result=pass; else result=fail; fi
           first_try=$([[ "$result" == pass && "$attempts" == 1 ]] && echo yes || echo no)
 
