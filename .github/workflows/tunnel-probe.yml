@@ -12,6 +12,10 @@ env:
   # How long each job keeps its tunnel open; real E2E jobs hold it for the 3-10 minutes the tests take.
   HOLD_SECONDS: 180
   TUNNEL_PORT: 8889
+  # Seconds between tunnel starts. Each job opens its tunnel at T0 + (job - 1) * STAGGER_SECONDS; 0 means all at once.
+  STAGGER_SECONDS: 20
+  # Seconds from the matrix job to T0, enough for every job to finish setup first.
+  T0_DELAY_SECONDS: 300
 
 jobs:
   matrix:
@@ -19,9 +23,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       jobs: ${{ steps.m.outputs.jobs }}
+      t0: ${{ steps.m.outputs.t0 }}
     steps:
       - id: m
-        run: echo "jobs=$(jq -nc --argjson n "$PROBE_JOBS" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "jobs=$(jq -nc --argjson n "$PROBE_JOBS" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
+          echo "t0=$(( $(date +%s) + T0_DELAY_SECONDS ))" >> "$GITHUB_OUTPUT"
 
   probe:
     name: Tunnel ${{ matrix.job }}
@@ -65,7 +72,12 @@ jobs:
           USE_CLOUDFLARE_TUNNEL: 1
           NODE_CONFIG: '{"tunnel":{"port":${{ env.TUNNEL_PORT }}}}'
           JOB: ${{ matrix.job }}
+          T0: ${{ needs.matrix.outputs.t0 }}
         run: |
+          ip=$(curl -s https://1.1.1.1/cdn-cgi/trace | sed -n 's/^ip=//p')
+          echo "Public IP: $ip"
+          wait=$(( T0 + (JOB - 1) * STAGGER_SECONDS - $(date +%s) ))
+          if (( wait > 0 )); then echo "Waiting ${wait}s for this job's slot"; sleep "$wait"; fi
           started=$(date -u +%FT%TZ)
           ./bin/tunnel.sh up "$HOME/tunnel.log" 2>&1 | tee /tmp/up.log
           finished=$(date -u +%FT%TZ)
@@ -77,8 +89,8 @@ jobs:
 
           mkdir -p /tmp/result
           jq -nc --arg job "$JOB" --arg result "$result" --arg first_try "$first_try" \
-            --argjson attempts "$attempts" --argjson r429 "$r429" --arg started "$started" --arg finished "$finished" \
-            '{job: ($job|tonumber), result: $result, first_try: $first_try, attempts: $attempts, lines_with_429: $r429, started: $started, finished: $finished}' \
+            --argjson attempts "$attempts" --argjson r429 "$r429" --arg started "$started" --arg finished "$finished" --arg ip "$ip" \
+            '{job: ($job|tonumber), ip: $ip, result: $result, first_try: $first_try, attempts: $attempts, lines_with_429: $r429, started: $started, finished: $finished}' \
             > "/tmp/result/probe-$JOB.json"
           cat "/tmp/result/probe-$JOB.json"
           echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -132,11 +144,11 @@ jobs:
         run: |
           jq -s 'sort_by(.job)' results/*.json > all.json
           {
-            echo "### Tunnel probe: $PROBE_JOBS parallel jobs"
+            echo "### Tunnel probe: $PROBE_JOBS parallel jobs, ${STAGGER_SECONDS}s apart"
             echo
             jq -r '"Passed: \(map(select(.result=="pass"))|length)/\(length), first try: \(map(select(.first_try=="yes"))|length)/\(length), jobs that saw 429: \(map(select(.lines_with_429>0))|length)"' all.json
             echo
-            echo "| Job | Result | First try | Attempts | Lines with 429 | Started | Finished |"
-            echo "|---|---|---|---|---|---|---|"
-            jq -r '.[] | "| \(.job) | \(.result) | \(.first_try) | \(.attempts) | \(.lines_with_429) | \(.started) | \(.finished) |"' all.json
+            echo "| Job | IP | Result | First try | Attempts | Lines with 429 | Started | Finished |"
+            echo "|---|---|---|---|---|---|---|---|"
+            jq -r '.[] | "| \(.job) | \(.ip) | \(.result) | \(.first_try) | \(.attempts) | \(.lines_with_429) | \(.started) | \(.finished) |"' all.json
           } | tee -a "$GITHUB_STEP_SUMMARY"
