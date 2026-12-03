@@ -15,7 +15,7 @@ env:
   # Seconds between tunnel starts. Each job opens its tunnel at T0 + (job - 1) * STAGGER_SECONDS; 0 means all at once.
   STAGGER_SECONDS: 0
   # Seconds from the matrix job to T0, enough for every job to finish setup first.
-  T0_DELAY_SECONDS: 150
+  T0_DELAY_SECONDS: 300
   CF_API: https://api.cloudflare.com/client/v4
 
 jobs:
