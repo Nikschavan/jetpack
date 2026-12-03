@@ -13,7 +13,7 @@ env:
   HOLD_SECONDS: 180
   TUNNEL_PORT: 8889
   # Seconds between tunnel starts. Each job opens its tunnel at T0 + (job - 1) * STAGGER_SECONDS; 0 means all at once.
-  STAGGER_SECONDS: 20
+  STAGGER_SECONDS: 0
   # Seconds from the matrix job to T0, enough for every job to finish setup first.
   T0_DELAY_SECONDS: 300
 
