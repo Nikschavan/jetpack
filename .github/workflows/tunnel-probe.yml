@@ -15,7 +15,7 @@ env:
   # Seconds between tunnel starts. Each job opens its tunnel at T0 + (job - 1) * STAGGER_SECONDS; 0 means all at once.
   STAGGER_SECONDS: 0
   # Seconds from the matrix job to T0, enough for every job to finish setup first.
-  T0_DELAY_SECONDS: 300
+  T0_DELAY_SECONDS: 150
   CF_API: https://api.cloudflare.com/client/v4
 
 jobs:
@@ -88,6 +88,8 @@ jobs:
           result=fail
           seconds_to_healthy=null
           curl_exit=null
+          seconds_to_dns=null
+          seconds_to_local_dns=null
 
           resp=$(api -X POST "$CF_API/accounts/$CF_ACCOUNT_ID/cfd_tunnel" --data "$(jq -nc --arg n "$name" '{name: $n, config_src: "cloudflare"}')")
           if check "Create tunnel" "$resp"; then
@@ -110,6 +112,29 @@ jobs:
             fi
 
             nohup cloudflared tunnel --no-autoupdate run --token "$token" > "$HOME/tunnel.log" 2>&1 &
+
+            # Nothing may look the hostname up through the runner's resolver before the record is live:
+            # a resolver that sees NXDOMAIN caches it for the zone's negative TTL (30 minutes on Cloudflare).
+            ns=$(dig +short NS "$CF_DOMAIN" @1.1.1.1 | head -1)
+            echo "Waiting for $ns to answer for the hostname"
+            for i in $(seq 1 60); do
+              if [[ -n "$(dig +short "$host" "@$ns")" ]]; then
+                seconds_to_dns=$(( $(date +%s) - t_start ))
+                echo "Authoritative answer after ${seconds_to_dns}s"
+                break
+              fi
+              sleep 1
+            done
+            sudo resolvectl flush-caches || true
+            for i in $(seq 1 60); do
+              if getent hosts "$host" > /dev/null; then
+                seconds_to_local_dns=$(( $(date +%s) - t_start ))
+                echo "Runner resolver answers after ${seconds_to_local_dns}s"
+                break
+              fi
+              echo "Runner resolver: no answer yet ($i)"
+              sleep 2
+            done
 
             echo "Checking https://$host"
             for attempt in $(seq 1 40); do
@@ -135,9 +160,9 @@ jobs:
           finished=$(date -u +%FT%TZ)
 
           mkdir -p /tmp/result
-          jq -nc --arg job "$JOB" --arg ip "$ip" --arg result "$result" --argjson secs "$seconds_to_healthy" --argjson curl_exit "$curl_exit" \
+          jq -nc --arg job "$JOB" --arg ip "$ip" --arg result "$result" --argjson secs "$seconds_to_healthy" --argjson curl_exit "$curl_exit" --argjson dns "$seconds_to_dns" --argjson local_dns "$seconds_to_local_dns" \
             --arg started "$started" --arg finished "$finished" --arg errors "$(IFS='; '; echo "${errors[*]}")" \
-            '{job: ($job|tonumber), ip: $ip, result: $result, seconds_to_healthy: $secs, last_curl_exit: (if $result == "pass" then null else $curl_exit end), api_errors: $errors, started: $started, finished: $finished}' \
+            '{job: ($job|tonumber), ip: $ip, result: $result, seconds_to_dns: $dns, seconds_to_local_dns: $local_dns, seconds_to_healthy: $secs, last_curl_exit: (if $result == "pass" then null else $curl_exit end), api_errors: $errors, started: $started, finished: $finished}' \
             > "/tmp/result/probe-$JOB.json"
           cat "/tmp/result/probe-$JOB.json"
           echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -194,7 +219,7 @@ jobs:
             echo
             jq -r '"Passed: \(map(select(.result=="pass"))|length)/\(length), jobs with API errors: \(map(select(.api_errors!=""))|length)"' all.json
             echo
-            echo "| Job | IP | Result | Seconds to healthy | Last curl exit | API errors | Started | Finished |"
-            echo "|---|---|---|---|---|---|---|---|"
-            jq -r '.[] | "| \(.job) | \(.ip) | \(.result) | \(.seconds_to_healthy) | \(.last_curl_exit) | \(.api_errors) | \(.started) | \(.finished) |"' all.json
+            echo "| Job | IP | Result | Seconds to DNS | Seconds to runner DNS | Seconds to healthy | Last curl exit | API errors | Started | Finished |"
+            echo "|---|---|---|---|---|---|---|---|---|---|"
+            jq -r '.[] | "| \(.job) | \(.ip) | \(.result) | \(.seconds_to_dns) | \(.seconds_to_local_dns) | \(.seconds_to_healthy) | \(.last_curl_exit) | \(.api_errors) | \(.started) | \(.finished) |"' all.json
           } | tee -a "$GITHUB_STEP_SUMMARY"
