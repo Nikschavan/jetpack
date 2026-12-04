@@ -1,0 +1,226 @@
+name: Tunnel probe
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Number of parallel jobs that each open one tunnel, like one E2E matrix entry does.
+  PROBE_JOBS: 12
+  # How long each job keeps its tunnel open; real E2E jobs hold it for the 3-10 minutes the tests take.
+  HOLD_SECONDS: 180
+  TUNNEL_PORT: 8889
+  # Seconds between tunnel starts. Each job opens its tunnel at T0 + (job - 1) * STAGGER_SECONDS; 0 means all at once.
+  STAGGER_SECONDS: 0
+  # Seconds from the matrix job to T0, enough for every job to finish setup first.
+  T0_DELAY_SECONDS: 300
+  CF_API: https://api.cloudflare.com/client/v4
+
+jobs:
+  matrix:
+    name: Build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.m.outputs.jobs }}
+      t0: ${{ steps.m.outputs.t0 }}
+    steps:
+      - id: m
+        run: |
+          echo "jobs=$(jq -nc --argjson n "$PROBE_JOBS" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
+          echo "t0=$(( $(date +%s) + T0_DELAY_SECONDS ))" >> "$GITHUB_OUTPUT"
+
+  probe:
+    name: Tunnel ${{ matrix.job }}
+    needs: matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJson( needs.matrix.outputs.jobs ) }}
+    env:
+      CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+      CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+      CF_ZONE_ID: ${{ secrets.CF_ZONE_ID }}
+      CF_DOMAIN: ${{ secrets.CF_DOMAIN }}
+      JOB: ${{ matrix.job }}
+    steps:
+      - name: Install cloudflared
+        run: |
+          curl -L --output cloudflared.deb https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-amd64.deb
+          echo "420c785222100e1e6bf9f692aca24ce0971d7918f642c52cf8ad8b6af5b41d2d  cloudflared.deb" | sha256sum -c
+          sudo dpkg -i cloudflared.deb
+
+      - name: Start origin
+        run: |
+          mkdir -p /tmp/origin
+          echo ok > /tmp/origin/index.html
+          nohup python3 -m http.server "$TUNNEL_PORT" --directory /tmp/origin > /tmp/origin.log 2>&1 &
+          sleep 1
+          curl -sf "http://localhost:$TUNNEL_PORT/" > /dev/null
+
+      - name: Create named tunnel
+        id: up
+        env:
+          T0: ${{ needs.matrix.outputs.t0 }}
+        run: |
+          api() { curl -sS -H "Authorization: Bearer $CF_API_TOKEN" -H "Content-Type: application/json" "$@"; }
+          errors=()
+          check() { # $1 = step name, $2 = response
+            if [[ "$(jq -r '.success' <<<"$2")" != true ]]; then
+              errors+=("$1: $(jq -c '.errors' <<<"$2")")
+              echo "::error::$1 failed: $(jq -c '.errors' <<<"$2")"
+              return 1
+            fi
+          }
+
+          ip=$(curl -s https://1.1.1.1/cdn-cgi/trace | sed -n 's/^ip=//p')
+          echo "Public IP: $ip"
+          wait=$(( T0 + (JOB - 1) * STAGGER_SECONDS - $(date +%s) ))
+          if (( wait > 0 )); then echo "Waiting ${wait}s for this job's slot"; sleep "$wait"; fi
+          started=$(date -u +%FT%TZ)
+          t_start=$(date +%s)
+
+          name="jetpack-probe-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$JOB"
+          host="probe-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$JOB.$CF_DOMAIN"
+          result=fail
+          seconds_to_healthy=null
+          curl_exit=null
+          seconds_to_dns=null
+          seconds_to_local_dns=null
+
+          resp=$(api -X POST "$CF_API/accounts/$CF_ACCOUNT_ID/cfd_tunnel" --data "$(jq -nc --arg n "$name" '{name: $n, config_src: "cloudflare"}')")
+          if check "Create tunnel" "$resp"; then
+            tid=$(jq -r '.result.id' <<<"$resp")
+            echo "TUNNEL_ID=$tid" >> "$GITHUB_ENV"
+            token=$(jq -r '.result.token // empty' <<<"$resp")
+            if [[ -z "$token" ]]; then
+              token=$(api "$CF_API/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$tid/token" | jq -r '.result')
+            fi
+            echo "::add-mask::$token"
+
+            ingress=$(jq -nc --arg h "$host" --arg s "http://localhost:$TUNNEL_PORT" '{config: {ingress: [{hostname: $h, service: $s}, {service: "http_status:404"}]}}')
+            resp=$(api -X PUT "$CF_API/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$tid/configurations" --data "$ingress")
+            check "Configure ingress" "$resp" || true
+
+            dns=$(jq -nc --arg n "$host" --arg c "$tid.cfargotunnel.com" '{type: "CNAME", name: $n, content: $c, proxied: true, ttl: 1}')
+            resp=$(api -X POST "$CF_API/zones/$CF_ZONE_ID/dns_records" --data "$dns")
+            if check "Create DNS record" "$resp"; then
+              echo "DNS_RECORD_ID=$(jq -r '.result.id' <<<"$resp")" >> "$GITHUB_ENV"
+            fi
+
+            nohup cloudflared tunnel --no-autoupdate run --token "$token" > "$HOME/tunnel.log" 2>&1 &
+
+            # Nothing may look the hostname up through the runner's resolver before the record is live:
+            # a resolver that sees NXDOMAIN caches it for the zone's negative TTL (30 minutes on Cloudflare).
+            ns=$(dig +short NS "$CF_DOMAIN" @1.1.1.1 | head -1)
+            echo "Waiting for $ns to answer for the hostname"
+            for i in $(seq 1 60); do
+              if [[ -n "$(dig +short "$host" "@$ns")" ]]; then
+                seconds_to_dns=$(( $(date +%s) - t_start ))
+                echo "Authoritative answer after ${seconds_to_dns}s"
+                break
+              fi
+              sleep 1
+            done
+            sudo resolvectl flush-caches || true
+            for i in $(seq 1 60); do
+              if getent hosts "$host" > /dev/null; then
+                seconds_to_local_dns=$(( $(date +%s) - t_start ))
+                echo "Runner resolver answers after ${seconds_to_local_dns}s"
+                break
+              fi
+              echo "Runner resolver: no answer yet ($i)"
+              sleep 2
+            done
+
+            echo "Checking https://$host"
+            for attempt in $(seq 1 40); do
+              set +e
+              code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 15 "https://$host/")
+              curl_exit=$?
+              set -e
+              if [[ "$code" == 200 ]]; then
+                result=pass
+                seconds_to_healthy=$(( $(date +%s) - t_start ))
+                echo "Healthy after $attempt checks, ${seconds_to_healthy}s from the first API call"
+                break
+              fi
+              echo "Check $attempt: HTTP $code (curl exit $curl_exit)"
+              if (( attempt == 1 || attempt % 10 == 0 )); then
+                echo "  system resolver: $(getent hosts "$host" | tr '\n' ' ')"
+                echo "  1.1.1.1:         $(dig +short "$host" @1.1.1.1 | tr '\n' ' ')"
+                echo "  resolv.conf:     $(grep nameserver /etc/resolv.conf | tr '\n' ' ')"
+              fi
+              sleep 3
+            done
+          fi
+          finished=$(date -u +%FT%TZ)
+
+          mkdir -p /tmp/result
+          jq -nc --arg job "$JOB" --arg ip "$ip" --arg result "$result" --argjson secs "$seconds_to_healthy" --argjson curl_exit "$curl_exit" --argjson dns "$seconds_to_dns" --argjson local_dns "$seconds_to_local_dns" \
+            --arg started "$started" --arg finished "$finished" --arg errors "$(IFS='; '; echo "${errors[*]}")" \
+            '{job: ($job|tonumber), run_attempt: ($ENV.GITHUB_RUN_ATTEMPT|tonumber), ip: $ip, result: $result, seconds_to_dns: $dns, seconds_to_local_dns: $local_dns, seconds_to_healthy: $secs, last_curl_exit: (if $result == "pass" then null else $curl_exit end), api_errors: $errors, started: $started, finished: $finished}' \
+            > "/tmp/result/probe-$JOB.json"
+          cat "/tmp/result/probe-$JOB.json"
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+
+      - name: Hold tunnel open
+        if: steps.up.outputs.result == 'pass'
+        run: sleep "$HOLD_SECONDS"
+
+      - name: Delete tunnel and DNS record
+        if: always()
+        run: |
+          api() { curl -sS -H "Authorization: Bearer $CF_API_TOKEN" -H "Content-Type: application/json" "$@"; }
+          pkill cloudflared || true
+          sleep 5
+          if [[ -n "${DNS_RECORD_ID:-}" ]]; then
+            api -X DELETE "$CF_API/zones/$CF_ZONE_ID/dns_records/$DNS_RECORD_ID" | jq -c '{success, errors}'
+          fi
+          if [[ -n "${TUNNEL_ID:-}" ]]; then
+            api -X DELETE "$CF_API/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/connections" | jq -c '{success, errors}'
+            api -X DELETE "$CF_API/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID" | jq -c '{success, errors}'
+          fi
+          echo "::group::Tunnel log"
+          cat "$HOME/tunnel.log" || true
+          echo "::endgroup::"
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: probe-${{ matrix.job }}
+          path: /tmp/result/probe-${{ matrix.job }}.json
+          overwrite: true
+
+      - name: Fail on tunnel failure
+        if: steps.up.outputs.result != 'pass'
+        run: exit 1
+
+  summary:
+    name: Summary
+    needs: probe
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: probe-*
+          merge-multiple: true
+          path: results
+
+      - name: Summarize
+        run: |
+          jq -s 'sort_by(.job)' results/*.json > all.json
+          {
+            echo "### Tunnel probe (named tunnels): $PROBE_JOBS parallel jobs, ${STAGGER_SECONDS}s apart"
+            echo
+            jq -r '"Passed: \(map(select(.result=="pass"))|length)/\(length), jobs with API errors: \(map(select(.api_errors!=""))|length)"' all.json
+            echo
+            echo "| Job | Run attempt | IP | Result | Seconds to DNS | Seconds to runner DNS | Seconds to healthy | Last curl exit | API errors | Started | Finished |"
+            echo "|---|---|---|---|---|---|---|---|---|---|---|"
+            jq -r '.[] | "| \(.job) | \(.run_attempt) | \(.ip) | \(.result) | \(.seconds_to_dns) | \(.seconds_to_local_dns) | \(.seconds_to_healthy) | \(.last_curl_exit) | \(.api_errors) | \(.started) | \(.finished) |"' all.json
+          } | tee -a "$GITHUB_STEP_SUMMARY"
