@@ -83,8 +83,8 @@ jobs:
           started=$(date -u +%FT%TZ)
           t_start=$(date +%s)
 
-          name="jetpack-probe-$GITHUB_RUN_ID-$JOB"
-          host="probe-$GITHUB_RUN_ID-$JOB.$CF_DOMAIN"
+          name="jetpack-probe-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$JOB"
+          host="probe-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$JOB.$CF_DOMAIN"
           result=fail
           seconds_to_healthy=null
           curl_exit=null
@@ -162,7 +162,7 @@ jobs:
           mkdir -p /tmp/result
           jq -nc --arg job "$JOB" --arg ip "$ip" --arg result "$result" --argjson secs "$seconds_to_healthy" --argjson curl_exit "$curl_exit" --argjson dns "$seconds_to_dns" --argjson local_dns "$seconds_to_local_dns" \
             --arg started "$started" --arg finished "$finished" --arg errors "$(IFS='; '; echo "${errors[*]}")" \
-            '{job: ($job|tonumber), ip: $ip, result: $result, seconds_to_dns: $dns, seconds_to_local_dns: $local_dns, seconds_to_healthy: $secs, last_curl_exit: (if $result == "pass" then null else $curl_exit end), api_errors: $errors, started: $started, finished: $finished}' \
+            '{job: ($job|tonumber), run_attempt: ($ENV.GITHUB_RUN_ATTEMPT|tonumber), ip: $ip, result: $result, seconds_to_dns: $dns, seconds_to_local_dns: $local_dns, seconds_to_healthy: $secs, last_curl_exit: (if $result == "pass" then null else $curl_exit end), api_errors: $errors, started: $started, finished: $finished}' \
             > "/tmp/result/probe-$JOB.json"
           cat "/tmp/result/probe-$JOB.json"
           echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -194,6 +194,7 @@ jobs:
         with:
           name: probe-${{ matrix.job }}
           path: /tmp/result/probe-${{ matrix.job }}.json
+          overwrite: true
 
       - name: Fail on tunnel failure
         if: steps.up.outputs.result != 'pass'
@@ -219,7 +220,7 @@ jobs:
             echo
             jq -r '"Passed: \(map(select(.result=="pass"))|length)/\(length), jobs with API errors: \(map(select(.api_errors!=""))|length)"' all.json
             echo
-            echo "| Job | IP | Result | Seconds to DNS | Seconds to runner DNS | Seconds to healthy | Last curl exit | API errors | Started | Finished |"
-            echo "|---|---|---|---|---|---|---|---|---|---|"
-            jq -r '.[] | "| \(.job) | \(.ip) | \(.result) | \(.seconds_to_dns) | \(.seconds_to_local_dns) | \(.seconds_to_healthy) | \(.last_curl_exit) | \(.api_errors) | \(.started) | \(.finished) |"' all.json
+            echo "| Job | Run attempt | IP | Result | Seconds to DNS | Seconds to runner DNS | Seconds to healthy | Last curl exit | API errors | Started | Finished |"
+            echo "|---|---|---|---|---|---|---|---|---|---|---|"
+            jq -r '.[] | "| \(.job) | \(.run_attempt) | \(.ip) | \(.result) | \(.seconds_to_dns) | \(.seconds_to_local_dns) | \(.seconds_to_healthy) | \(.last_curl_exit) | \(.api_errors) | \(.started) | \(.finished) |"' all.json
           } | tee -a "$GITHUB_STEP_SUMMARY"
