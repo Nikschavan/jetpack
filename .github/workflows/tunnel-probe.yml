@@ -1,0 +1,149 @@
+name: Tunnel probe
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Number of parallel jobs that each open one tunnel, like one E2E matrix entry does.
+  PROBE_JOBS: 12
+  # How long each job keeps its tunnel open; real E2E jobs hold it for the 3-10 minutes the tests take.
+  HOLD_SECONDS: 180
+  TUNNEL_PORT: 8889
+  # The localtunnel server E2E used before the switch to Cloudflare quick tunnels.
+  LOCALTUNNEL_HOST: https://a8c-localtunnel.cyou
+  # Seconds between tunnel starts. Each job opens its tunnel at T0 + (job - 1) * STAGGER_SECONDS; 0 means all at once.
+  STAGGER_SECONDS: 0
+  # Seconds from the matrix job to T0, enough for every job to finish setup first.
+  T0_DELAY_SECONDS: 300
+
+jobs:
+  matrix:
+    name: Build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.m.outputs.jobs }}
+      t0: ${{ steps.m.outputs.t0 }}
+    steps:
+      - id: m
+        run: |
+          echo "jobs=$(jq -nc --argjson n "$PROBE_JOBS" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
+          echo "t0=$(( $(date +%s) + T0_DELAY_SECONDS ))" >> "$GITHUB_OUTPUT"
+
+  probe:
+    name: Tunnel ${{ matrix.job }}
+    needs: matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJson( needs.matrix.outputs.jobs ) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup tools
+        uses: $/.github/actions/tool-setup
+        with:
+          php: false
+          pnpm-save-cache: false
+
+      - name: Install monorepo
+        run: pnpm install
+
+      - name: Start origin
+        run: |
+          mkdir -p /tmp/origin
+          echo ok > /tmp/origin/index.html
+          nohup python3 -m http.server "$TUNNEL_PORT" --directory /tmp/origin > /tmp/origin.log 2>&1 &
+          sleep 1
+          curl -sf "http://localhost:$TUNNEL_PORT/" > /dev/null
+
+      - name: Create tunnel
+        id: up
+        working-directory: tools/e2e-commons
+        env:
+          NODE_CONFIG: '{"tunnel":{"host":"${{ env.LOCALTUNNEL_HOST }}","port":${{ env.TUNNEL_PORT }}}}'
+          JOB: ${{ matrix.job }}
+          T0: ${{ needs.matrix.outputs.t0 }}
+        run: |
+          ip=$(curl -s https://1.1.1.1/cdn-cgi/trace | sed -n 's/^ip=//p')
+          echo "Public IP: $ip"
+          wait=$(( T0 + (JOB - 1) * STAGGER_SECONDS - $(date +%s) ))
+          if (( wait > 0 )); then echo "Waiting ${wait}s for this job's slot"; sleep "$wait"; fi
+          started=$(date -u +%FT%TZ)
+          ./bin/tunnel.sh up "$HOME/tunnel.log" 2>&1 | tee /tmp/up.log
+          finished=$(date -u +%FT%TZ)
+
+          attempts=$(grep -c 'Opening new tunnel' /tmp/up.log || true)
+          r429=$(grep -c '429' /tmp/up.log || true)
+          if grep -q 'Tunnel setup successful' /tmp/up.log; then result=pass; else result=fail; fi
+          first_try=$([[ "$result" == pass && "$attempts" == 1 ]] && echo yes || echo no)
+
+          mkdir -p /tmp/result
+          jq -nc --arg job "$JOB" --arg result "$result" --arg first_try "$first_try" \
+            --argjson attempts "$attempts" --argjson r429 "$r429" --arg started "$started" --arg finished "$finished" --arg ip "$ip" \
+            '{job: ($job|tonumber), run_attempt: ($ENV.GITHUB_RUN_ATTEMPT|tonumber), ip: $ip, result: $result, first_try: $first_try, attempts: $attempts, lines_with_429: $r429, started: $started, finished: $finished}' \
+            > "/tmp/result/probe-$JOB.json"
+          cat "/tmp/result/probe-$JOB.json"
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+
+          if [[ "$result" == fail ]]; then
+            echo "::error::Tunnel $JOB failed after $attempts attempts ($r429 lines with 429)"
+          elif [[ "$first_try" == no ]]; then
+            echo "::warning::Tunnel $JOB needed $attempts attempts ($r429 lines with 429)"
+          fi
+
+      - name: Hold tunnel open
+        if: steps.up.outputs.result == 'pass'
+        run: sleep "$HOLD_SECONDS"
+
+      - name: Close tunnel
+        if: always()
+        working-directory: tools/e2e-commons
+        env:
+          NODE_CONFIG: '{"tunnel":{"host":"${{ env.LOCALTUNNEL_HOST }}","port":${{ env.TUNNEL_PORT }}}}'
+        run: |
+          ./bin/tunnel.sh down || true
+          echo "::group::Tunnel log"
+          cat "$HOME/tunnel.log" || true
+          echo "::endgroup::"
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: probe-${{ matrix.job }}
+          path: /tmp/result/probe-${{ matrix.job }}.json
+          overwrite: true
+
+      - name: Fail on tunnel failure
+        if: steps.up.outputs.result != 'pass'
+        run: exit 1
+
+  summary:
+    name: Summary
+    needs: probe
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: probe-*
+          merge-multiple: true
+          path: results
+
+      - name: Summarize
+        run: |
+          jq -s 'sort_by(.job)' results/*.json > all.json
+          {
+            echo "### Tunnel probe (localtunnel): $PROBE_JOBS parallel jobs, ${STAGGER_SECONDS}s apart"
+            echo
+            jq -r '"Passed: \(map(select(.result=="pass"))|length)/\(length), first try: \(map(select(.first_try=="yes"))|length)/\(length), jobs that saw 429: \(map(select(.lines_with_429>0))|length)"' all.json
+            echo
+            echo "| Job | Run attempt | IP | Result | First try | Attempts | Lines with 429 | Started | Finished |"
+            echo "|---|---|---|---|---|---|---|---|---|"
+            jq -r '.[] | "| \(.job) | \(.run_attempt) | \(.ip) | \(.result) | \(.first_try) | \(.attempts) | \(.lines_with_429) | \(.started) | \(.finished) |"' all.json
+          } | tee -a "$GITHUB_STEP_SUMMARY"
