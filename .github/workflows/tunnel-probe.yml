@@ -90,7 +90,7 @@ jobs:
           mkdir -p /tmp/result
           jq -nc --arg job "$JOB" --arg result "$result" --arg first_try "$first_try" \
             --argjson attempts "$attempts" --argjson r429 "$r429" --arg started "$started" --arg finished "$finished" --arg ip "$ip" \
-            '{job: ($job|tonumber), ip: $ip, result: $result, first_try: $first_try, attempts: $attempts, lines_with_429: $r429, started: $started, finished: $finished}' \
+            '{job: ($job|tonumber), run_attempt: ($ENV.GITHUB_RUN_ATTEMPT|tonumber), ip: $ip, result: $result, first_try: $first_try, attempts: $attempts, lines_with_429: $r429, started: $started, finished: $finished}' \
             > "/tmp/result/probe-$JOB.json"
           cat "/tmp/result/probe-$JOB.json"
           echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -123,6 +123,7 @@ jobs:
         with:
           name: probe-${{ matrix.job }}
           path: /tmp/result/probe-${{ matrix.job }}.json
+          overwrite: true
 
       - name: Fail on tunnel failure
         if: steps.up.outputs.result != 'pass'
@@ -148,7 +149,7 @@ jobs:
             echo
             jq -r '"Passed: \(map(select(.result=="pass"))|length)/\(length), first try: \(map(select(.first_try=="yes"))|length)/\(length), jobs that saw 429: \(map(select(.lines_with_429>0))|length)"' all.json
             echo
-            echo "| Job | IP | Result | First try | Attempts | Lines with 429 | Started | Finished |"
-            echo "|---|---|---|---|---|---|---|---|"
-            jq -r '.[] | "| \(.job) | \(.ip) | \(.result) | \(.first_try) | \(.attempts) | \(.lines_with_429) | \(.started) | \(.finished) |"' all.json
+            echo "| Job | Run attempt | IP | Result | First try | Attempts | Lines with 429 | Started | Finished |"
+            echo "|---|---|---|---|---|---|---|---|---|"
+            jq -r '.[] | "| \(.job) | \(.run_attempt) | \(.ip) | \(.result) | \(.first_try) | \(.attempts) | \(.lines_with_429) | \(.started) | \(.finished) |"' all.json
           } | tee -a "$GITHUB_STEP_SUMMARY"
